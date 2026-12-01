@@ -937,7 +937,7 @@ Functions
   .. versionchanged::
     5.6.0 PIDs are returned in sorted order
 
-.. function:: process_iter(attrs=None, ad_value=None)
+.. function:: process_iter(attrs=None, ad_value=None, *, audit=False)
 
   Return an iterator yielding a :class:`Process` class instance for all running
   processes on the local machine.
@@ -955,6 +955,26 @@ Functions
 
   Sorting order in which processes are returned is based on their PID.
 
+  If *audit* is ``True`` (Linux only) the iterator uses the same identity
+  auditing as :meth:`Process.audit_reads()`: every PID is bound to a fresh
+  :class:`Process` at the start of its row read and ``info`` is the dictionary
+  returned by an audited :meth:`Process.as_dict()` call. In audit mode
+  *attrs* **must** be a non-empty list or tuple containing only
+  ``'exe'``, ``'cmdline'``, ``'uids'`` and ``'open_files'``; any other value
+  raises :class:`ValueError`. *audit* itself must be a real boolean (anything
+  else raises :class:`ValueError`); on platforms other than Linux
+  ``audit=True`` raises :class:`NotImplementedError`.
+
+  Each row is read under its own audit session, which is released before the
+  row is yielded. If the process behind a PID disappears or its PID is reused
+  while the row is being read, that PID is skipped for this round (a later call
+  to :func:`process_iter` snapshots the PID list again and yields the process
+  now owning the PID). Audit rows are never inserted into the internal
+  :func:`process_iter` cache, so a later audit or normal scan cannot change the
+  ``info`` of an already delivered object; pausing or closing the audit
+  iterator does not affect other scans. When *audit* is ``False`` (the
+  default) the historical behavior is unchanged.
+
   Example::
 
     >>> import psutil
@@ -964,6 +984,18 @@ Functions
     {'name': 'systemd', 'pid': 1, 'username': 'root'}
     {'name': 'kthreadd', 'pid': 2, 'username': 'root'}
     {'name': 'ksoftirqd/0', 'pid': 3, 'username': 'root'}
+    ...
+
+  Audited iteration (each ``info`` is guaranteed to come from a single
+  process identity)::
+
+    >>> import psutil
+    >>> attrs = ["exe", "cmdline", "uids", "open_files"]
+    >>> for proc in psutil.process_iter(attrs=attrs, audit=True):
+    ...     print(proc.pid, proc.info["cmdline"])
+    ...
+    1 ['/sbin/init', 'some', 'args']
+    6 ['/usr/bin/python3', 'script.py']
     ...
 
   A dict comprehensions to create a ``{pid: info, ...}`` data structure::
@@ -988,6 +1020,9 @@ Functions
 
   .. versionchanged::
     6.0.0 added ``psutil.process_iter.cache_clear()`` API.
+
+  .. versionadded::
+    7.3.0 added the keyword-only *audit* parameter (Linux only).
 
 .. function:: pid_exists(pid)
 
@@ -1191,6 +1226,87 @@ Process class
     +------------------------------+-------------------------------+------------------------------+------------------------------+--------------------------+--------------------------+
 
     .. versionadded:: 5.0.0
+
+  .. method:: audit_reads()
+
+    Context manager enabling **identity-audited reads** of
+    :meth:`exe`, :meth:`cmdline`, :meth:`uids`,
+    :meth:`open_files` and :meth:`as_dict` on this :class:`Process`.
+    Linux only; on other platforms calling it raises
+    :class:`NotImplementedError`.
+
+    Why this exists: when psutil reads a process through ``/proc``,
+    the PID and the information fetched a moment later may belong to
+    two different processes. The original process can exit and the
+    kernel can recycle its PID in between two reads, so e.g. the UID
+    read first and the command line read afterwards may describe
+    different processes. The audit block binds every supported read
+    to the exact process this :class:`Process` instance was created
+    for. Identity is ``(PID, start time in clock ticks since boot)``
+    (the same monotonic start time used internally to detect PID
+    reuse), read fresh from ``/proc/<pid>/stat`` on every
+    verification.
+
+    Identity is verified when entering the block and before and after
+    every audited read; for :meth:`as_dict` it is also verified once
+    more after the whole dictionary has been assembled. If the
+    process has already disappeared on entry, or it disappears or its
+    PID is reused while a read is in flight, :class:`NoSuchProcess` is
+    raised and (for :meth:`as_dict`) the partial dictionary is
+    discarded: the dictionary is returned only if the whole batch
+    passed the identity check. An :class:`AccessDenied` raised while
+    verifying identity is propagated directly (it is **not** replaced
+    by the *ad_value* argument of :meth:`as_dict`). When identity
+    matches, single-field reads keep their normal permission-error
+    behavior and :meth:`as_dict` keeps filling field-level
+    :class:`AccessDenied`/:class:`ZombieProcess` failures with
+    *ad_value*.
+
+    In audit mode :meth:`as_dict` accepts only a **non-empty list or
+    tuple** of field names chosen from ``"exe"``, ``"cmdline"``,
+    ``"uids"`` and ``"open_files"``; every other argument (including
+    ``None``, an empty list/tuple, a string, a set or an unknown
+    name) raises :class:`ValueError`. Outside an audit block
+    :meth:`as_dict` behaves exactly as documented above.
+
+    Caches never serve as the basis for an audited identity or field:
+    the cached :attr:`Process.exe` value and the memoization caches
+    installed by an outer :meth:`oneshot` block (including the
+    platform-level ``/proc`` file caches) are bypassed and every
+    audited read performs a fresh ``/proc`` read. The outer caches
+    themselves are left untouched.
+
+    Nested ``audit_reads()`` blocks reuse the identity bound by the
+    outermost block of the same thread; each block releases its own
+    session on exit (also when the body raises), and the audit state
+    for a thread is freed when its outermost block exits. Audits
+    opened concurrently on the same :class:`Process` from different
+    threads are independent: each thread pushes and pops its own
+    session and cleans up after itself. Values already returned by
+    audited reads are plain snapshots and do not change with later
+    reads.
+
+    Example::
+
+      >>> import psutil
+      >>> p = psutil.Process(pid)
+      >>> with p.audit_reads():
+      ...     cmdline = p.cmdline()          # identity checked around the read
+      ...     uids = p.uids()
+      ...     info = p.as_dict(
+      ...         attrs=["exe", "cmdline", "uids", "open_files"],
+      ...         ad_value=None,
+      ...     )
+      ...
+      >>> # If `pid` was recycled by another process during the block,
+      >>> # the next audited call raises NoSuchProcess instead of
+      >>> # silently returning the successor's data.
+
+    For whole-directory scans use
+    :func:`process_iter(attrs=..., audit=True)`, which applies the
+    same guarantees row by row in ascending PID order.
+
+    .. versionadded:: 7.3.0
 
   .. attribute:: pid
 

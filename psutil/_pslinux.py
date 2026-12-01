@@ -1863,6 +1863,31 @@ class Process:
         return self._ctime + boot_time()
 
     @wrap_exceptions
+    def audit_starttime(self):
+        # Fresh read of the monotonic process start time (seconds since
+        # boot) used by Process.audit_reads() to verify process identity.
+        # This deliberately bypasses both self._ctime and the
+        # memoized _parse_stat_file() cache (which may have been
+        # activated by an outer oneshot() context): a cached start
+        # time would hide the fact that the PID was reused.
+        data = bcat(f"{self._procfs_path}/{self.pid}/stat")
+        rpar = data.rfind(b')')
+        fields = data[rpar + 2 :].split()
+        return float(fields[19]) / CLOCK_TICKS
+
+    @wrap_exceptions
+    def audit_uids(
+        self, _uids_re=re.compile(br'Uid:\t(\d+)\t(\d+)\t(\d+)')
+    ):
+        # Same as uids() but always reads /proc/<pid>/status fresh,
+        # bypassing the memoized _read_status_file() cache which an
+        # outer oneshot() context may have populated.
+        with open_binary(f"{self._procfs_path}/{self.pid}/status") as f:
+            data = f.read()
+        real, effective, saved = _uids_re.findall(data)[0]
+        return ntp.puids(int(real), int(effective), int(saved))
+
+    @wrap_exceptions
     def memory_info(self):
         #  ============================================================
         # | FIELD  | DESCRIPTION                         | AKA  | TOP  |

@@ -278,6 +278,59 @@ def _check_conn_kind(kind):
 
 
 # =====================================================================
+# --- Audit reads (Linux only)
+# =====================================================================
+#
+# When querying a process through /proc the PID and the information
+# read afterwards may belong to two different processes: the process
+# may die and its PID be recycled in between two reads. The audit mode
+# binds a set of read-only getters to the exact process a Process
+# instance was created for, whose identity is (PID, start time since
+# boot). Every audited read verifies the identity before and after the
+# actual read and raises NoSuchProcess if the PID disappeared or was
+# reused.
+
+# The only fields supported by Process.audit_reads() /
+# process_iter(audit=True). They are the ones whose values are read
+# from independent /proc files and which are most affected by the
+# PID-reuse race described above.
+_AUDIT_FIELDS = ("exe", "cmdline", "uids", "open_files")
+_AUDIT_FIELDS_SET = frozenset(_AUDIT_FIELDS)
+
+# An audit session binds a Process to its creation identity
+# (pid, monotonic start time). A stack of these is kept in a
+# thread-local so that nested audits reuse the outer identity and
+# concurrent audits of the same Process do not interfere.
+_AuditSession = collections.namedtuple("_AuditSession", ["ident"])
+
+
+def _validate_audit_attrs(attrs):
+    """Validate the *attrs* argument of an audited as_dict() /
+    process_iter() call. It must be a non-empty list or tuple and may
+    only contain the four audited field names. A new list of names is
+    returned. Any invalid input raises ValueError."""
+    if not isinstance(attrs, (list, tuple)) or len(attrs) == 0:
+        msg = (
+            "audit mode requires attrs to be a non-empty list or tuple "
+            "of field names chosen from {}; got {!r}".format(
+                ", ".join(_AUDIT_FIELDS), attrs
+            )
+        )
+        raise ValueError(msg)
+    names = []
+    for name in attrs:
+        if not isinstance(name, str) or name not in _AUDIT_FIELDS_SET:
+            msg = (
+                "invalid audit attr {!r}; allowed field names are: {}".format(
+                    name, ", ".join(_AUDIT_FIELDS)
+                )
+            )
+            raise ValueError(msg)
+        names.append(name)
+    return names
+
+
+# =====================================================================
 # --- Process class
 # =====================================================================
 
@@ -308,6 +361,14 @@ class Process:
 
     To prevent this problem for all other methods you can use
     is_running() before querying the process.
+
+    On Linux the :meth:`audit_reads` context manager provides
+    identity-guaranteed reads of :meth:`exe`, :meth:`cmdline`,
+    :meth:`uids`, :meth:`open_files` and :meth:`as_dict`: inside its
+    block every read is bound to this Process' ``(PID, start time
+    since boot)`` identity and raises NoSuchProcess if the process
+    disappears or its PID is reused. :func:`process_iter` supports the
+    same guarantee via its ``audit=True`` keyword.
     """
 
     def __init__(self, pid=None):
@@ -334,6 +395,12 @@ class Process:
         self._pid_reused = False
         self._hash = None
         self._lock = threading.RLock()
+        # Thread-local stack of active audit_reads() sessions. Keeping
+        # the stack thread-local means an audit only guards the reads
+        # performed by the thread which entered it, and concurrent
+        # audits of the same Process each push/pop their own session
+        # and release their own resources.
+        self._audit_tls = threading.local()
         # used for caching on Windows only (on POSIX ppid may change)
         self._ppid = None
         # platform-specific modules define an _psplatform.Process
@@ -552,7 +619,23 @@ class Process:
         *ad_value* is the value which gets assigned in case
         AccessDenied or ZombieProcess exception is raised when
         retrieving that particular process information.
+
+        When called inside an :meth:`audit_reads` block the audit
+        rules apply: *attrs* must be a non-empty list or tuple and
+        may only contain ``'exe'``, ``'cmdline'``, ``'uids'`` and
+        ``'open_files'`` (anything else raises ValueError); every
+        field is read from the same process identity (PID + start
+        time since boot) and the dictionary is returned only if the
+        identity still matches after the whole batch has been read.
         """
+        session = self._audit_session()
+        if session is None:
+            return self._as_dict_normal(attrs=attrs, ad_value=ad_value)
+        return self._as_dict_audited(
+            attrs=attrs, ad_value=ad_value, session=session
+        )
+
+    def _as_dict_normal(self, attrs=None, ad_value=None):
         valid_names = _as_dict_attrnames
         if attrs is not None:
             if not isinstance(attrs, (list, tuple, set, frozenset)):
@@ -588,6 +671,220 @@ class Process:
                     continue
                 retdict[name] = ret
         return retdict
+
+    def _as_dict_audited(self, attrs, ad_value, session):
+        # Audit-mode as_dict. Validation is strict (non-empty list or
+        # tuple, four fields only) and happens before any read.
+        names = _validate_audit_attrs(attrs)
+        retdict = {}
+        for name in names:
+            # Identity is verified before and after every single field
+            # read. These checks are deliberately outside the
+            # AccessDenied/ZombieProcess handler below: an
+            # AccessDenied coming from identity verification must
+            # propagate to the caller instead of being replaced by
+            # ad_value.
+            self._audit_check_identity(session)
+            try:
+                value = self._audit_field_read(name)
+            except (AccessDenied, ZombieProcess):
+                # Same backfill semantics as the regular as_dict():
+                # permission/zombie errors of a field read are filled
+                # with ad_value as long as identity still matches.
+                value = ad_value
+            self._audit_check_identity(session)
+            retdict[name] = value
+        # Whole-dictionary gate: the dict is only returned once the
+        # identity is confirmed for the complete batch.
+        self._audit_check_identity(session)
+        return retdict
+
+    # --- audit reads -------------------------------------------------
+
+    def audit_reads(self):
+        """Context manager enabling identity-audited reads of
+        :meth:`exe`, :meth:`cmdline`, :meth:`uids`,
+        :meth:`open_files` and :meth:`as_dict` on this Process.
+        Linux only; raises NotImplementedError on other platforms.
+
+        The audited reads only ever target the process this Process
+        instance was created for, identified by ``(pid, start time
+        since boot)``. Identity is verified when entering the block,
+        before and after every read, and (for as_dict) once more
+        after the whole dictionary has been assembled. If the process
+        has already disappeared on entry, or disappears / its PID is
+        reused while reading, :class:`NoSuchProcess` is raised.
+        :class:`AccessDenied` raised while verifying identity is
+        propagated directly.
+
+        Caches left by an outer :meth:`oneshot` block (including the
+        per-method memoization caches) and the Process' own cached
+        ``exe`` value are never used as the basis for an audited
+        identity or field: every audited read performs a fresh
+        /proc read.
+
+        Nested ``audit_reads()`` blocks reuse the outer identity and
+        only the outermost exit releases the audit state for the
+        calling thread. Audits opened concurrently on the same
+        Process from different threads are independent and each
+        releases its own resources, including when the block exits
+        with an exception.
+
+        Example::
+
+            import psutil
+            p = psutil.Process(pid)
+            with p.audit_reads():
+                cmdline = p.cmdline()
+                uids = p.uids()
+                info = p.as_dict(
+                    attrs=["exe", "cmdline", "uids", "open_files"],
+                    ad_value=None,
+                )
+
+        If the PID is recycled by another process between reads the
+        next audited call raises NoSuchProcess instead of silently
+        returning the successor's data.
+        """
+        if not LINUX:
+            raise NotImplementedError(
+                "Process.audit_reads() is only supported on Linux"
+            )
+        return self._audit_reads_context()
+
+    @contextlib.contextmanager
+    def _audit_reads_context(self):
+        stack = self._audit_stack()
+        parent = stack[-1] if stack else None
+        # Nested audits stick to the identity bound by the outermost
+        # audit of this thread instead of re-deriving it.
+        ident = parent.ident if parent is not None else self._ident
+        session = _AuditSession(ident=ident)
+        stack.append(session)
+        try:
+            # Bind/verify identity on entry; raises NoSuchProcess or
+            # AccessDenied before the body runs.
+            self._audit_check_identity(session)
+            yield session
+        finally:
+            # Always release this session, even on exception.
+            try:
+                stack.remove(session)
+            except ValueError:
+                pass
+            if not stack:
+                try:
+                    del self._audit_tls.stack
+                except AttributeError:
+                    pass
+
+    def _audit_stack(self):
+        """Return the thread-local stack of active audit sessions,
+        creating it on first use."""
+        stack = getattr(self._audit_tls, "stack", None)
+        if stack is None:
+            stack = []
+            self._audit_tls.stack = stack
+        return stack
+
+    def _audit_session(self):
+        """Return the active audit session for the current thread,
+        or None if this call is not inside an audit block."""
+        stack = getattr(self._audit_tls, "stack", None)
+        return stack[-1] if stack else None
+
+    def _audit_check_identity(self, session):
+        """Verify that the PID still belongs to the audited process.
+
+        Reads the boot-relative start time straight from /proc and
+        compares it with the identity bound when the audit started.
+        A missing /proc entry (process gone) or a different start
+        time (PID reused) raises NoSuchProcess. Permission errors from
+        the identity read are translated by the platform layer into
+        AccessDenied and are intentionally not caught here.
+        """
+        starttime = self._proc.audit_starttime()
+        current_ident = (self.pid, starttime)
+        if current_ident != session.ident:
+            msg = (
+                f"process with PID {self.pid} no longer matches the "
+                "audited identity (PID + start time since boot); "
+                "the process exited or its PID was reused"
+            )
+            raise NoSuchProcess(self.pid, self._name, msg=msg)
+
+    def _audit_read(self, reader):
+        """Run *reader* (a zero-argument callable returning a field
+        value) between two identity checks."""
+        session = self._audit_session()
+        if session is None:  # pragma: no cover - callers check first
+            return reader()
+        self._audit_check_identity(session)
+        result = reader()
+        self._audit_check_identity(session)
+        return result
+
+    def _audit_field_read(self, name):
+        """Perform a fresh, cache-bypassing read of one of the four
+        audited fields."""
+        if name == "exe":
+            return self._exe_uncached()
+        if name == "cmdline":
+            return self._cmdline_uncached()
+        if name == "uids":
+            return self._uids_uncached()
+        if name == "open_files":
+            return self._open_files_uncached()
+        raise ValueError(f"invalid audit field {name!r}")  # pragma: no cover
+
+    def _exe_uncached(self):
+        """The body of Process.exe() without the self._exe cache."""
+
+        def guess_it(fallback):
+            # try to guess exe from cmdline[0] in absence of a native
+            # exe representation
+            cmdline = self.cmdline()
+            if cmdline and hasattr(os, 'access') and hasattr(os, 'X_OK'):
+                exe = cmdline[0]  # the possible exe
+                # Attempt to guess only in case of an absolute path.
+                # It is not safe otherwise as the process might have
+                # changed cwd.
+                if (
+                    os.path.isabs(exe)
+                    and os.path.isfile(exe)
+                    and os.access(exe, os.X_OK)
+                ):
+                    return exe
+            if isinstance(fallback, AccessDenied):
+                raise fallback
+            return fallback
+
+        try:
+            exe = self._proc.exe()
+        except AccessDenied as err:
+            return guess_it(fallback=err)
+        else:
+            if not exe:
+                # underlying implementation can legitimately return an
+                # empty string; if that's the case we don't want to
+                # raise AD while guessing from the cmdline
+                try:
+                    exe = guess_it(fallback=exe)
+                except AccessDenied:
+                    pass
+            return exe
+
+    def _cmdline_uncached(self):
+        return self._proc.cmdline()
+
+    def _uids_uncached(self):
+        # Uses the platform's fresh status read so that a cache
+        # populated by an outer oneshot() cannot be used.
+        return self._proc.audit_uids()
+
+    def _open_files_uncached(self):
+        return self._proc.open_files()
+
 
     def parent(self):
         """Return the parent process as a Process object pre-emptively
@@ -706,46 +1003,22 @@ class Process:
         May also be an empty string.
         The return value is cached after first call.
         """
-
-        def guess_it(fallback):
-            # try to guess exe from cmdline[0] in absence of a native
-            # exe representation
-            cmdline = self.cmdline()
-            if cmdline and hasattr(os, 'access') and hasattr(os, 'X_OK'):
-                exe = cmdline[0]  # the possible exe
-                # Attempt to guess only in case of an absolute path.
-                # It is not safe otherwise as the process might have
-                # changed cwd.
-                if (
-                    os.path.isabs(exe)
-                    and os.path.isfile(exe)
-                    and os.access(exe, os.X_OK)
-                ):
-                    return exe
-            if isinstance(fallback, AccessDenied):
-                raise fallback
-            return fallback
+        session = self._audit_session()
+        if session is not None:
+            # Audited read: fresh /proc read plus identity checks,
+            # bypassing the self._exe cache.
+            return self._audit_read(self._exe_uncached)
 
         if self._exe is None:
-            try:
-                exe = self._proc.exe()
-            except AccessDenied as err:
-                return guess_it(fallback=err)
-            else:
-                if not exe:
-                    # underlying implementation can legitimately return an
-                    # empty string; if that's the case we don't want to
-                    # raise AD while guessing from the cmdline
-                    try:
-                        exe = guess_it(fallback=exe)
-                    except AccessDenied:
-                        pass
-                self._exe = exe
+            self._exe = self._exe_uncached()
         return self._exe
 
     def cmdline(self):
         """The command line this process has been called with."""
-        return self._proc.cmdline()
+        session = self._audit_session()
+        if session is not None:
+            return self._audit_read(self._cmdline_uncached)
+        return self._cmdline_uncached()
 
     def status(self):
         """The process current status as a STATUS_* constant."""
@@ -799,11 +1072,27 @@ class Process:
     if POSIX:
 
         @memoize_when_activated
+        def _uids_cached(self):
+            # Return process UIDs as a (real, effective, saved)
+            # namedtuple. Memoized while oneshot() is active.
+            return self._proc.uids()
+
         def uids(self):
             """Return process UIDs as a (real, effective, saved)
             namedtuple.
             """
-            return self._proc.uids()
+            session = self._audit_session()
+            if session is not None:
+                # Audited read bypasses the oneshot memoization cache
+                # (and the platform status-file cache) so a value
+                # cached by an outer oneshot cannot be reused.
+                return self._audit_read(self._uids_uncached)
+            return self._uids_cached()
+
+        # oneshot() activates/deactivates the memoization cache via
+        # these hooks attached to the decorated implementation.
+        uids.cache_activate = _uids_cached.cache_activate
+        uids.cache_deactivate = _uids_cached.cache_deactivate
 
         def gids(self):
             """Return process GIDs as a (real, effective, saved)
@@ -1221,7 +1510,10 @@ class Process:
         (path, fd) namedtuples including the absolute file name
         and file descriptor number.
         """
-        return self._proc.open_files()
+        session = self._audit_session()
+        if session is not None:
+            return self._audit_read(self._open_files_uncached)
+        return self._open_files_uncached()
 
     def net_connections(self, kind='inet'):
         """Return socket connections opened by process as a list of
@@ -1367,7 +1659,8 @@ class Process:
 _as_dict_attrnames = {
     x for x in dir(Process) if not x.startswith("_") and x not in
      {'send_signal', 'suspend', 'resume', 'terminate', 'kill', 'wait',
-      'is_running', 'as_dict', 'parent', 'parents', 'children', 'rlimit',
+      'is_running', 'as_dict', 'audit_reads', 'parent', 'parents',
+      'children', 'rlimit',
       'connections', 'oneshot'}
 }
 # fmt: on
@@ -1492,8 +1785,8 @@ _pmap = {}
 _pids_reused = set()
 
 
-def process_iter(attrs=None, ad_value=None):
-    """Return a generator yielding a Process instance for all
+def process_iter(attrs=None, ad_value=None, *, audit=False):
+    """Return an iterator yielding a Process instance for all
     running processes.
 
     Every new Process instance is only created once and then cached
@@ -1509,7 +1802,40 @@ def process_iter(attrs=None, ad_value=None):
     to returned Process instance.
     If *attrs* is an empty list it will retrieve all process info
     (slow).
+
+    If *audit* is True (Linux only) the iteration uses the identity
+    audit mechanism described in :meth:`Process.audit_reads`: each PID
+    is bound to a fresh Process at the start of its row read and the
+    ``info`` dict is produced by an audited
+    :meth:`Process.as_dict` call. In audit mode *attrs* must be a
+    non-empty list or tuple containing only ``'exe'``, ``'cmdline'``,
+    ``'uids'`` and ``'open_files'``. If a process disappears or its
+    PID is reused while its row is being read that PID is skipped for
+    this round (a later iteration sees the successor). Audit rows are
+    not stored in the internal Process cache, so later scans never
+    mutate the ``info`` of already delivered objects and closing or
+    pausing this iterator does not affect other scans.
+    *audit* must be a real boolean; any other value raises
+    ValueError. On platforms other than Linux ``audit=True`` raises
+    NotImplementedError. When *audit* is False (the default) the
+    historical, non-audited behavior is used unchanged.
     """
+    if not isinstance(audit, bool):
+        raise ValueError(
+            f"audit must be a boolean (True or False), got {audit!r}"
+        )
+    if audit:
+        if not LINUX:
+            raise NotImplementedError(
+                "process_iter(audit=True) is only supported on Linux"
+            )
+        names = _validate_audit_attrs(attrs)
+        return _process_iter_audit(names, ad_value)
+    return _process_iter(attrs, ad_value)
+
+
+def _process_iter(attrs=None, ad_value=None):
+    # Historical process_iter() implementation (audit=False).
     global _pmap
 
     def add(pid):
@@ -1544,6 +1870,33 @@ def process_iter(attrs=None, ad_value=None):
                 remove(pid)
     finally:
         _pmap = pmap
+
+
+def _process_iter_audit(attrs, ad_value):
+    # Audit-enabled process_iter() implementation. *attrs* is a
+    # validated non-empty list/tuple of the four audited field names.
+    # PIDs are snapshotted and sorted ascending once. Each row gets
+    # its own fresh Process and its own audit session, which is fully
+    # released (context exited) before the row is yielded.
+    for pid in sorted(_psplatform.pids()):
+        try:
+            proc = Process(pid)
+            with proc.audit_reads():
+                # as_dict() detects the active audit session and runs
+                # the strict, whole-dictionary-checked read.
+                info = proc.as_dict(attrs=attrs, ad_value=ad_value)
+        except NoSuchProcess:
+            # The process was gone before binding or disappeared / was
+            # replaced while this row was read: skip this PID for
+            # this round. A fresh process_iter() call snapshots PIDs
+            # again and will yield the successor under the same PID.
+            continue
+        # The audit context has exited here: this row's audit resources
+        # are released before the Process is delivered. The proc is a
+        # fresh object never inserted into the shared _pmap cache, so
+        # later audits or normal scans cannot change its info.
+        proc.info = info
+        yield proc
 
 
 process_iter.cache_clear = lambda: _pmap.clear()  # noqa: PLW0108

@@ -1,5 +1,23 @@
 *Bug tracker at https://github.com/giampaolo/psutil/issues*
 
+7.3.0
+=====
+
+**Enhancements**
+
+- Add ``Process.audit_reads()`` context manager and the keyword-only
+  ``audit=True`` parameter of :func:`process_iter` (Linux only). The
+  audited reads of :meth:`Process.exe`, :meth:`Process.cmdline`,
+  :meth:`Process.uids`, :meth:`Process.open_files` and
+  :meth:`Process.as_dict` are bound to the process identity
+  ``(PID, start time since boot)`` captured when the ``Process`` was
+  created. Identity is verified before and after every read (and after
+  the whole ``as_dict`` batch), so a process that disappears or whose
+  PID is reused while reading raises :class:`NoSuchProcess` instead of
+  silently returning another process' data. In audit mode
+  ``as_dict`` / ``process_iter`` accept a non-empty list or tuple of
+  the four supported field names only; ``audit`` must be a boolean.
+
 7.2.1
 =====
 

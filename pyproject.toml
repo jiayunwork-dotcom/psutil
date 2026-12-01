@@ -255,7 +255,7 @@ addopts = [
     "-p no:pastebin",
     "-p xdist",
 ]
-verbosity_subtests = "0"
+verbosity_subtests = 0
 testpaths = ["tests/"]
 python_files = ["test_*.py"]
 

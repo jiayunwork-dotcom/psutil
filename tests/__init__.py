@@ -1097,6 +1097,7 @@ class process_namespace:
 
     ignored = [
         ('as_dict', (), {}),
+        ('audit_reads', (), {}),
         ('children', (), {'recursive': True}),
         ('connections', (), {}),  # deprecated
         ('is_running', (), {}),
