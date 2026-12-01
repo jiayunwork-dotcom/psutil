@@ -180,7 +180,7 @@ __all__ = [
     "cpu_times", "cpu_percent", "cpu_times_percent", "cpu_count",   # cpu
     "cpu_stats",  # "cpu_freq", "getloadavg"
     "net_io_counters", "net_connections", "net_if_addrs",           # network
-    "net_if_stats",
+    "net_if_stats", "net_namespace_snapshot",
     "disk_io_counters", "disk_partitions", "disk_usage",            # disk
     # "sensors_temperatures", "sensors_battery", "sensors_fans"     # sensors
     "users", "boot_time",                                           # others
@@ -274,6 +274,32 @@ def _check_conn_kind(kind):
     kinds = tuple(_common.conn_tmap)
     if kind not in kinds:
         msg = f"invalid kind argument {kind!r}; valid ones are: {kinds}"
+        raise ValueError(msg)
+
+
+# Kinds which a net_namespace_snapshot() snapshot is able to serve.
+_SNAPSHOT_KINDS = ("inet4", "tcp4", "udp4")
+
+
+def _check_snapshot_kind(kind):
+    """Check the `kind` parameter when used together with a snapshot."""
+    if kind not in _SNAPSHOT_KINDS:
+        msg = (
+            f"invalid kind argument {kind!r} for a network namespace"
+            f" snapshot; valid ones are: {_SNAPSHOT_KINDS}"
+        )
+        raise ValueError(msg)
+
+
+def _check_snapshot(snapshot):
+    """Check that *snapshot* is a value returned by
+    net_namespace_snapshot()."""
+    klass = getattr(_psplatform, "_NetNamespaceSnapshot", None)
+    if klass is None or not isinstance(snapshot, klass):
+        msg = (
+            f"invalid snapshot argument {snapshot!r}; it must be a value"
+            " returned by psutil.net_namespace_snapshot()"
+        )
         raise ValueError(msg)
 
 
@@ -1515,7 +1541,7 @@ class Process:
             return self._audit_read(self._open_files_uncached)
         return self._open_files_uncached()
 
-    def net_connections(self, kind='inet'):
+    def net_connections(self, kind='inet', snapshot=None):
         """Return socket connections opened by process as a list of
         (fd, family, type, laddr, raddr, status) namedtuples.
         The *kind* parameter filters for connections that match the
@@ -1536,8 +1562,29 @@ class Process:
         | unix       | UNIX socket (both UDP and TCP protocols)           |
         | all        | the sum of all the possible families and protocols |
         +------------+----------------------------------------------------+
+
+        If *snapshot* is given (a snapshot returned by
+        :func:`net_namespace_snapshot`) the connections are selected
+        from it, without reading the proc filesystem again. Only rows
+        attributed to this process' (procfs path, PID, start time since
+        boot) are returned; the connection tuples are the same
+        per-process tuples as above. Only the ``"inet4"``, ``"tcp4"``
+        and ``"udp4"`` kinds are accepted together with a snapshot.
+        Since snapshots are Linux-only, using this keyword on other
+        platforms raises NotImplementedError.
         """
+        if snapshot is not None and not LINUX:
+            raise NotImplementedError(
+                "the snapshot argument is only supported on Linux"
+            )
         _check_conn_kind(kind)
+        if snapshot is not None:
+            _check_snapshot(snapshot)
+            _check_snapshot_kind(kind)
+            ident = self._ident
+            return snapshot._select_process(
+                self._proc._procfs_path, self.pid, ident, kind
+            )
         return self._proc.net_connections(kind)
 
     @_common.deprecated_method(replacement="net_connections")
@@ -2530,7 +2577,7 @@ net_io_counters.cache_clear = functools.partial(
 net_io_counters.cache_clear.__doc__ = "Clears nowrap argument cache"
 
 
-def net_connections(kind='inet'):
+def net_connections(kind='inet', snapshot=None):
     """Return system-wide socket connections as a list of
     (fd, family, type, laddr, raddr, status, pid) namedtuples.
     In case of limited privileges 'fd' and 'pid' may be set to -1
@@ -2555,9 +2602,65 @@ def net_connections(kind='inet'):
     +------------+----------------------------------------------------+
 
     On macOS this function requires root privileges.
+
+    If *snapshot* is given (a snapshot returned by
+    :func:`net_namespace_snapshot`) the connections are selected from
+    it without reading the proc filesystem again, as ``(namespace,
+    connection)`` pairs. The connection part is the same system-wide
+    connection tuple as above. Only the ``"inet4"``, ``"tcp4"`` and
+    ``"udp4"`` kinds are accepted together with a snapshot; kinds
+    which are invalid on this platform, or which combine with a
+    snapshot wrongly, raise ValueError. Since snapshots are Linux-only,
+    using this keyword on other platforms raises NotImplementedError.
     """
+    if snapshot is not None and not LINUX:
+        raise NotImplementedError(
+            "the snapshot argument is only supported on Linux"
+        )
+    if snapshot is not None:
+        _check_snapshot(snapshot)
+        _check_snapshot_kind(kind)
+        return snapshot._select(kind)
     _check_conn_kind(kind)
     return _psplatform.net_connections(kind)
+
+
+def net_namespace_snapshot():
+    """Return an inventory of the IPv4 sockets (TCP and UDP) living in
+    every network namespace reachable through the processes visible at
+    call time. Linux only; on other platforms it raises
+    NotImplementedError.
+
+    The inventory is collected by reading ``/proc/<pid>/net/{tcp,udp}``
+    of the visible processes, so it also covers namespaces other than
+    the caller's one, without switching namespace. The returned object
+    exposes:
+
+     - a list of ``(namespace, conn)`` pairs via
+       :func:`net_connections` (and :meth:`Process.net_connections`)
+       when passed as their *snapshot* argument. *namespace* is the
+       ``(st_dev, st_ino)`` pair of the ``ns/net`` entry of the
+       namespace; *conn* is a regular psutil connection tuple.
+     - ``missing_namespaces``: namespaces for which a complete pair of
+       TCP and UDP tables could not be collected together with the
+       same process generation. Such namespaces contribute no rows.
+     - ``incomplete_pids``: PIDs whose namespace was unknown, whose
+       file descriptors could not be read completely, or which were
+       replaced while their file descriptors were being collected.
+       Their file descriptors never attribute a socket to a process.
+
+    Only non-zero socket inodes appearing exactly once in the collected
+    tables are used to attribute a connection to a ``(pid, fd)`` pair;
+    the holding process may live in another namespace. Rows with no
+    trustworthy owner have ``pid=None`` and ``fd=-1``. The snapshot is
+    self-contained: once delivered it never reads the proc filesystem
+    again and is not affected by PID reuse or later collections.
+    """
+    if not LINUX:
+        raise NotImplementedError(
+            "net_namespace_snapshot() is only supported on Linux"
+        )
+    return _psplatform.net_namespace_snapshot()
 
 
 def net_if_addrs():

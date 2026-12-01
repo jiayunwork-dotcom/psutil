@@ -18,6 +18,22 @@
   ``as_dict`` / ``process_iter`` accept a non-empty list or tuple of
   the four supported field names only; ``audit`` must be a boolean.
 
+- Add ``psutil.net_namespace_snapshot()`` (Linux only) and the
+  *snapshot* argument of :func:`psutil.net_connections` and
+  :meth:`Process.net_connections`. The snapshot inventories the IPv4
+  TCP and UDP sockets of every network namespace reachable through the
+  visible processes by reading ``/proc/<pid>/net/{tcp,udp}``, so that
+  namespaces other than the caller's one are covered without switching
+  namespace. Each namespace is identified by the ``(st_dev, st_ino)``
+  pair of its ``ns/net`` entry and is collected as a single TCP + UDP
+  table pair coming from one process generation ``(PID, start time
+  since boot)``; tables from different attempts are never mixed. A
+  socket is attributed to a ``(pid, fd)`` pair only if its inode is
+  non-zero and appears exactly once across the collected tables, and
+  the holder may live in another namespace. The returned object exposes
+  ``missing_namespaces`` and ``incomplete_pids`` and, once delivered,
+  never reads the proc filesystem again.
+
 7.2.1
 =====
 

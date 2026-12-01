@@ -597,7 +597,7 @@ Network
     5.3.0 numbers no longer wrap (restart from zero) across calls thanks to new
     *nowrap* argument.
 
-.. function:: net_connections(kind='inet')
+.. function:: net_connections(kind='inet', snapshot=None)
 
   Return system-wide socket connections as a list of named tuples.
   Every named tuple provides 7 attributes:
@@ -658,6 +658,19 @@ Network
   On macOS and AIX this function requires root privileges.
   To get per-process connections use :meth:`Process.net_connections`.
   Also, see `netstat.py`_ example script.
+
+  If *snapshot* is given (a value returned by
+  :func:`net_namespace_snapshot`, Linux only) the result is read from the
+  snapshot instead of the proc filesystem, and it is a list of
+  ``(namespace, connection)`` pairs. *namespace* is the ``(st_dev, st_ino)``
+  pair identifying the network namespace; *connection* is a regular
+  connection tuple as described above. Only the ``"inet4"``, ``"tcp4"`` and
+  ``"udp4"`` kinds are valid with a snapshot; any other value raises
+  :class:`ValueError`, and a value which is not a snapshot raises
+  :class:`ValueError` too. Using *snapshot* on platforms other than Linux
+  raises :class:`NotImplementedError`. When *snapshot* is ``None``
+  (the default) the historical behavior is used unchanged.
+
   Example:
 
     >>> import psutil
@@ -693,6 +706,49 @@ Network
 
   .. versionchanged:: 5.9.5 : OpenBSD: retrieve *laddr* path for AF_UNIX
     sockets (before it was an empty string).
+
+  .. versionchanged:: 7.3.0 : added the *snapshot* argument (Linux only).
+
+.. function:: net_namespace_snapshot()
+
+  Return an inventory of the IPv4 sockets (TCP and UDP) of every network
+  namespace reachable through the processes visible at call time. Linux
+  only; on other platforms calling it raises
+  :class:`NotImplementedError`.
+
+  ``/proc/net/{tcp,udp}`` only exposes the network namespace of the calling
+  process. This function instead reads ``/proc/<pid>/net/{tcp,udp}`` of the
+  visible processes, so it also covers the other network namespaces without
+  switching namespace.
+
+  The returned object is self-contained: once delivered it never reads the
+  proc filesystem again, and neither later PID reuse nor later collections
+  can change what it returns. Pass it as the *snapshot* argument of
+  :func:`net_connections` or :meth:`Process.net_connections` to read from it
+  (see above). It also exposes:
+
+  - **missing_namespaces**: a :class:`frozenset` of the ``(st_dev, st_ino)``
+    namespace identifiers for which a full pair of TCP and UDP tables could
+    not be collected from one and the same process generation. Such a
+    namespace contributes no rows. If a representative does not provide
+    both tables, another process of the same namespace is tried; tables from
+    different attempts are never combined.
+  - **incomplete_pids**: a :class:`frozenset` of the PIDs whose namespace
+    could not be determined, whose file descriptors could not be read
+    completely, or which were replaced while their file descriptors were
+    being collected. The file descriptors of these PIDs never attribute a
+    socket to a process.
+
+  A socket is attributed to a ``(pid, fd)`` pair only when its inode is
+  non-zero and appears exactly once across all the collected tables. The
+  holding process may belong to another namespace. Every matching PID/fd
+  contributes a row; rows with no trustworthy owner are still reported, with
+  ``pid=None`` and ``fd=-1``.
+
+  At most two protocol tables are open at any time and all of them are
+  closed before this function returns.
+
+  .. versionadded:: 7.3.0
 
 .. function:: net_if_addrs()
 
@@ -2022,7 +2078,7 @@ Process class
     .. versionchanged::
       4.1.0 new *position*, *mode* and *flags* fields on Linux.
 
-  .. method:: net_connections(kind="inet")
+  .. method:: net_connections(kind="inet", snapshot=None)
 
     Return socket connections opened by process as a list of named tuples.
     To get system-wide connections use :func:`psutil.net_connections()`.
@@ -2109,10 +2165,24 @@ Process class
       (AIX) :class:`psutil.AccessDenied` is always raised unless running
       as root (lsof does the same).
 
+    If *snapshot* is given (a value returned by
+    :func:`net_namespace_snapshot`, Linux only) the result is read from the
+    snapshot as a list of ``(namespace, connection)`` pairs, without touching
+    the proc filesystem again. Only the rows attributed to this process
+    (same procfs path, same PID and same start time since boot) are
+    returned; the connection part is the regular per-process tuple described
+    above. Only the ``"inet4"``, ``"tcp4"`` and ``"udp4"`` kinds are valid
+    with a snapshot (any other raises :class:`ValueError`), and an invalid
+    snapshot raises :class:`ValueError`. On platforms other than Linux the
+    *snapshot* argument raises :class:`NotImplementedError`. When *snapshot*
+    is ``None`` (the default) the historical behavior is used unchanged.
+
     .. versionchanged:: 5.3.0 : *laddr* and *raddr* are named tuples.
 
     .. versionchanged:: 6.0.0 : method renamed from `connections` to
       `net_connections`.
+
+    .. versionchanged:: 7.3.0 : added the *snapshot* argument (Linux only).
 
   .. method:: connections()
 

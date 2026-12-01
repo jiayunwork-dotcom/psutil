@@ -942,6 +942,416 @@ def net_connections(kind='inet'):
     return _net_connections.retrieve(kind)
 
 
+# =====================================================================
+# --- network namespaces snapshot
+# =====================================================================
+#
+# /proc/net/{tcp,udp} only exposes the network namespace of the
+# calling process. Other namespaces can be reached without switching
+# namespace by reading /proc/<pid>/net/{tcp,udp} of a process which
+# lives in them. This is what net_namespace_snapshot() does.
+#
+# A namespace is identified by the (st_dev, st_ino) pair of its
+# /proc/<pid>/ns/net entry. A process generation is identified by
+# (PID, start time in seconds since boot), which is the same identity
+# used by psutil.Process for PID-reuse detection.
+#
+# For every namespace a single (TCP, UDP) pair of tables is collected.
+# The two tables are read from the same process generation, inside the
+# same namespace, and both are re-validated before and after the read:
+# tables coming from different attempts are never mixed together. If a
+# representative can no longer provide both tables another process of
+# the same namespace is tried; if nobody can, the namespace is
+# reported as missing.
+
+
+def _snapshot_kind_types(kind):
+    """Map a snapshot-supported *kind* to the connection types it
+    selects."""
+    if kind == "tcp4":
+        return {socket.SOCK_STREAM}
+    if kind == "udp4":
+        return {socket.SOCK_DGRAM}
+    # "inet4"
+    return {socket.SOCK_STREAM, socket.SOCK_DGRAM}
+
+
+class _NetNamespaceSnapshot:
+    """Immutable, self-contained inventory of the IPv4 sockets living
+    in the network namespaces visible to the processes which existed
+    when the snapshot was taken.
+
+    Once built it never touches the proc filesystem again: neither
+    later PID reuse nor later collections can change what it returns.
+    """
+
+    __slots__ = (
+        "_incomplete_pids",
+        "_missing_namespaces",
+        "_pids",
+        "_procfs_path",
+        "_rows",
+    )
+
+    def __init__(self, procfs_path, pids_, rows, missing, incomplete):
+        self._procfs_path = procfs_path
+        self._pids = frozenset(pids_)
+        self._rows = tuple(rows)
+        self._missing_namespaces = frozenset(missing)
+        self._incomplete_pids = frozenset(incomplete)
+
+    @property
+    def procfs_path(self):
+        """The PROCFS_PATH value the snapshot was collected from."""
+        return self._procfs_path
+
+    @property
+    def pids(self):
+        """The PIDs which were visible when the snapshot was taken."""
+        return self._pids
+
+    @property
+    def missing_namespaces(self):
+        """Namespaces whose complete TCP + UDP tables could not be
+        collected. They contribute no rows to the snapshot."""
+        return self._missing_namespaces
+
+    @property
+    def incomplete_pids(self):
+        """PIDs whose namespace was unknown, whose fds could not be
+        read completely, or which were replaced while their fds were
+        being collected. Their fds never attribute a row."""
+        return self._incomplete_pids
+
+    def __repr__(self):
+        namespaces = {row.namespace for row in self._rows}
+        return "{}(procfs_path={!r}, namespaces={}, rows={})".format(
+            self.__class__.__name__,
+            self._procfs_path,
+            len(namespaces),
+            len(self._rows),
+        )
+
+    def _select(self, kind):
+        types = _snapshot_kind_types(kind)
+        return [
+            (row.namespace, row.conn)
+            for row in self._rows
+            if row.conn.type in types
+        ]
+
+    def _select_process(self, procfs_path, pid, ident, kind):
+        types = _snapshot_kind_types(kind)
+        ret = []
+        for row in self._rows:
+            if (
+                row.pid == pid
+                and row.procfs_path == procfs_path
+                and row.ident == ident
+                and row.conn.type in types
+            ):
+                conn = row.conn
+                ret.append((
+                    row.namespace,
+                    ntp.pconn(
+                        conn.fd,
+                        conn.family,
+                        conn.type,
+                        conn.laddr,
+                        conn.raddr,
+                        conn.status,
+                    ),
+                ))
+        return ret
+
+
+# A parsed /proc/<pid>/net/{tcp,udp} row. "inode" is kept as a string
+# so that it can be compared verbatim against fd symlink targets.
+_NetTableRow = namedtuple(
+    "_NetTableRow", ["inode", "family", "type", "laddr", "raddr", "status"]
+)
+
+# One row of the snapshot: the namespace it belongs to, the system
+# connection tuple, and (optionally) the process which owns the fd. The
+# owner fields are all None for rows with no trustworthy attribution.
+# "ident" is the owning process' (pid, start time since boot) identity,
+# the same one used by psutil.Process.
+_NetSnapshotRow = namedtuple(
+    "_NetSnapshotRow",
+    ["namespace", "conn", "procfs_path", "pid", "ident"],
+)
+
+
+class _IncompleteProcessError(Exception):
+    """Internal: a PID could not be fully inspected."""
+
+
+def _read_starttime(procfs_path, pid):
+    """Return the process start time in seconds since boot, read fresh
+    from /proc/<pid>/stat."""
+    data = bcat(f"{procfs_path}/{pid}/stat")
+    rpar = data.rfind(b')')
+    fields = data[rpar + 2 :].split()
+    try:
+        return float(fields[19]) / CLOCK_TICKS
+    except (IndexError, ValueError) as err:
+        msg = f"error while parsing {procfs_path}/{pid}/stat: {err}"
+        raise ValueError(msg) from err
+
+
+def _read_netns_id(procfs_path, pid):
+    """Return the (st_dev, st_ino) pair identifying the network
+    namespace of *pid*."""
+    st = os.stat(f"{procfs_path}/{pid}/ns/net")
+    return (st.st_dev, st.st_ino)
+
+
+def _read_proc_state(procfs_path, pid):
+    """Return ``(starttime, (st_dev, st_ino))`` for *pid*."""
+    starttime = _read_starttime(procfs_path, pid)
+    netns = _read_netns_id(procfs_path, pid)
+    return (starttime, netns)
+
+
+def _read_proc_fds(procfs_path, pid, ident):
+    """Return a {inode: [(pid, fd), ...]} mapping for *pid*.
+
+    Only non-zero socket inodes are kept. Any failure to read the fd
+    directory, or a change of the process generation while reading,
+    makes the whole batch untrustworthy: _IncompleteProcessError is
+    raised and the caller drops all of this PID's fds.
+    """
+    inodes = defaultdict(list)
+    fd_dir = f"{procfs_path}/{pid}/fd"
+    try:
+        names = os.listdir(fd_dir)
+    except OSError as err:
+        raise _IncompleteProcessError(str(err)) from err
+    for name in names:
+        try:
+            fd = int(name)
+        except ValueError:
+            continue
+        try:
+            target = readlink(f"{fd_dir}/{name}")
+        except (FileNotFoundError, ProcessLookupError):
+            # The fd was closed while we were reading; the process
+            # itself may still be alive.
+            continue
+        except OSError as err:
+            if err.errno in {errno.EINVAL, errno.ENAMETOOLONG}:
+                continue
+            raise _IncompleteProcessError(str(err)) from err
+        if not target.startswith('socket:['):
+            continue
+        inode = target[8:][:-1]
+        if inode and inode != '0':
+            inodes[inode].append((pid, fd))
+    # Detect PID reuse which happened while the fd directory was read.
+    try:
+        if _read_starttime(procfs_path, pid) != ident:
+            raise _IncompleteProcessError("process generation changed")
+    except OSError as err:
+        raise _IncompleteProcessError(str(err)) from err
+    return inodes
+
+
+def _parse_net_table(fileobj, family, type_):
+    """Parse an already open /proc/<pid>/net/{tcp,udp} file."""
+    name = getattr(fileobj, "name", "<net table>")
+    fileobj.readline()  # skip header
+    rows = []
+    for lineno, line in enumerate(fileobj, 1):
+        try:
+            _, laddr, raddr, status, _, _, _, _, _, inode = line.split()[:10]
+        except ValueError:
+            msg = (
+                f"error while parsing {name}; malformed line"
+                f" {lineno} {line!r}"
+            )
+            raise RuntimeError(msg) from None
+        if type_ == socket.SOCK_STREAM:
+            try:
+                status = TCP_STATUSES[status]
+            except KeyError:
+                msg = (
+                    f"error while parsing {name}; unknown TCP"
+                    f" status {status!r} at line {lineno}"
+                )
+                raise RuntimeError(msg) from None
+        else:
+            status = _common.CONN_NONE
+        laddr = NetConnections.decode_address(laddr, family)
+        raddr = NetConnections.decode_address(raddr, family)
+        rows.append(_NetTableRow(inode, family, type_, laddr, raddr, status))
+    return rows
+
+
+def _try_collect_tables(procfs_path, pid, ident, netns):
+    """Try to collect a complete (TCP, UDP) pair of tables for the
+    *netns* namespace from process *pid*.
+
+    Both tables are read from a single representative and validated
+    before, between and after the reads. Between the two opens at most
+    two protocol tables are open at any time and both are closed before
+    returning. Return (tcp_rows, udp_rows) on success, None otherwise.
+    """
+    try:
+        if _read_proc_state(procfs_path, pid) != (ident, netns):
+            return None
+        tcp_file = udp_file = None
+        try:
+            tcp_file = open_text(f"{procfs_path}/{pid}/net/tcp")
+            if _read_proc_state(procfs_path, pid) != (ident, netns):
+                return None
+            udp_file = open_text(f"{procfs_path}/{pid}/net/udp")
+            if _read_proc_state(procfs_path, pid) != (ident, netns):
+                return None
+            tcp_rows = _parse_net_table(
+                tcp_file, socket.AF_INET, socket.SOCK_STREAM
+            )
+            udp_rows = _parse_net_table(
+                udp_file, socket.AF_INET, socket.SOCK_DGRAM
+            )
+        finally:
+            if tcp_file is not None:
+                tcp_file.close()
+            if udp_file is not None:
+                udp_file.close()
+        if _read_proc_state(procfs_path, pid) != (ident, netns):
+            return None
+        return (tcp_rows, udp_rows)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _inode_is_nonzero(inode):
+    try:
+        return int(inode, 10) != 0
+    except (TypeError, ValueError):
+        return False
+
+
+def net_namespace_snapshot():
+    """Collect an inventory of the IPv4 sockets of every network
+    namespace reachable through the processes visible at call time."""
+    procfs_path = get_procfs_path()
+    visible_pids = sorted(set(pids()))
+
+    # Phase 1: for every PID capture its generation and its namespace,
+    # then its socket fds. A PID whose generation/namespace is unknown,
+    # whose fds cannot be read completely, or which is replaced while
+    # its fds are collected is reported as incomplete: none of its fds
+    # may attribute a socket. A PID with a known namespace but unusable
+    # fds can still serve as a table representative.
+    pid_idents = {}
+    pid_netns = {}
+    pid_fds = {}
+    incomplete_pids = set()
+    for pid in visible_pids:
+        try:
+            ident = _read_starttime(procfs_path, pid)
+            netns = _read_netns_id(procfs_path, pid)
+        except (OSError, ValueError):
+            incomplete_pids.add(pid)
+            continue
+        pid_idents[pid] = ident
+        pid_netns[pid] = netns
+        try:
+            fds = _read_proc_fds(procfs_path, pid, ident)
+        except (OSError, ValueError, _IncompleteProcessError):
+            incomplete_pids.add(pid)
+            continue
+        pid_fds[pid] = fds
+
+    # Phase 2: group the usable PIDs by namespace. The PID range is
+    # the one fixed above: processes appearing later are ignored.
+    groups = defaultdict(list)
+    for pid in visible_pids:
+        if pid in pid_netns:
+            groups[pid_netns[pid]].append(pid)
+
+    # Phase 3: one complete TCP + UDP pair per namespace. Try the
+    # representatives in order until one provides both tables; a failed
+    # attempt is discarded in its entirety and never mixed with another.
+    tables = {}
+    missing_namespaces = set()
+    for netns in sorted(groups):
+        for pid in sorted(groups[netns]):
+            result = _try_collect_tables(
+                procfs_path, pid, pid_idents[pid], netns
+            )
+            if result is not None:
+                tables[netns] = result
+                break
+        else:
+            missing_namespaces.add(netns)
+
+    # Phase 4: a socket inode is trustworthy only if it is non-zero and
+    # appears exactly once in all the collected tables.
+    seen_inodes = set()
+    repeated_inodes = set()
+    for tcp_rows, udp_rows in tables.values():
+        for row in tcp_rows + udp_rows:
+            if not _inode_is_nonzero(row.inode):
+                continue
+            if row.inode in seen_inodes:
+                repeated_inodes.add(row.inode)
+            else:
+                seen_inodes.add(row.inode)
+    unique_inodes = seen_inodes - repeated_inodes
+
+    # Map trustworthy inodes to every (pid, fd) which holds them,
+    # regardless of the namespace the holder lives in.
+    inode_holders = defaultdict(list)
+    for pid, fds in pid_fds.items():
+        for inode, pairs in fds.items():
+            if inode in unique_inodes:
+                inode_holders[inode].extend(
+                    (pid, (pid, pid_idents[pid]), fd) for _, fd in pairs
+                )
+
+    # Phase 5: emit immutable rows.
+    rows = []
+    for netns in sorted(tables):
+        tcp_rows, udp_rows = tables[netns]
+        for table_row in tcp_rows + udp_rows:
+            holders = sorted(set(inode_holders.get(table_row.inode, [])))
+            if holders:
+                for pid, ident, fd in holders:
+                    conn = ntp.sconn(
+                        fd,
+                        table_row.family,
+                        table_row.type,
+                        table_row.laddr,
+                        table_row.raddr,
+                        table_row.status,
+                        pid,
+                    )
+                    rows.append(
+                        _NetSnapshotRow(netns, conn, procfs_path, pid, ident)
+                    )
+            else:
+                conn = ntp.sconn(
+                    -1,
+                    table_row.family,
+                    table_row.type,
+                    table_row.laddr,
+                    table_row.raddr,
+                    table_row.status,
+                    None,
+                )
+                rows.append(_NetSnapshotRow(netns, conn, None, None, None))
+
+    return _NetNamespaceSnapshot(
+        procfs_path,
+        visible_pids,
+        rows,
+        missing_namespaces,
+        incomplete_pids,
+    )
+
+
 def net_io_counters():
     """Return network I/O statistics for every network interface
     installed on the system as a dict of raw tuples.
