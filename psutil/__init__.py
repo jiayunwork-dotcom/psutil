@@ -172,7 +172,7 @@ __all__ = [
     # "RLIMIT_NICE", "RLIMIT_RTPRIO", "RLIMIT_RTTIME", "RLIMIT_SIGPENDING",
 
     # classes
-    "Process", "Popen",
+    "Process", "Popen", "CpuSampler",
 
     # functions
     "pid_exists", "pids", "process_iter", "wait_procs",             # proc
@@ -2022,7 +2022,7 @@ def cpu_count(logical=True):
     return ret
 
 
-def cpu_times(percpu=False):
+def cpu_times(percpu=False, sample=None):
     """Return system-wide CPU times as a namedtuple.
     Every CPU time represents the seconds the CPU has spent in the
     given mode. The namedtuple's fields availability varies depending on the
@@ -2043,7 +2043,20 @@ def cpu_times(percpu=False):
     First element of the list refers to first CPU, second element
     to second CPU and so on.
     The order of the list is consistent across calls.
+
+    On Linux, if *sample* is given (a token returned by
+    :meth:`CpuSampler.sample`), return instead a ``{cpu_number: times}``
+    dict built from that sampled frame. *sample* requires
+    ``percpu=True``.
     """
+    if sample is not None:
+        if not percpu:
+            msg = "sample requires percpu=True"
+            raise ValueError(msg)
+        if not isinstance(sample, _CpuSample):
+            msg = f"invalid sample token (got {sample!r})"
+            raise ValueError(msg)
+        return dict(sample._sampler._frame_for(sample).cpus)
     if not percpu:
         return _psplatform.cpu_times()
     else:
@@ -2121,7 +2134,224 @@ def _cpu_times_deltas(t1, t2):
     return _ntp.scputimes(*field_deltas)
 
 
-def cpu_percent(interval=None, percpu=False):
+def _cpu_percent_calc(t1, t2):
+    """Given two cpu_times() ntuples return the busy percentage."""
+    times_delta = _cpu_times_deltas(t1, t2)
+    all_delta = _cpu_tot_time(times_delta)
+    busy_delta = _cpu_busy_time(times_delta)
+
+    try:
+        busy_perc = (busy_delta / all_delta) * 100
+    except ZeroDivisionError:
+        return 0.0
+    else:
+        return round(busy_perc, 1)
+
+
+def _cpu_times_percent_calc(t1, t2):
+    """Given two cpu_times() ntuples return the per-field percentages."""
+    nums = []
+    times_delta = _cpu_times_deltas(t1, t2)
+    all_delta = _cpu_tot_time(times_delta)
+    # "scale" is the value to multiply each delta with to get percentages.
+    # We use "max" to avoid division by zero (if all_delta is 0, then all
+    # fields are 0 so percentages will be 0 too. all_delta cannot be a
+    # fraction because cpu times are integers)
+    scale = 100.0 / max(1, all_delta)
+    for field_delta in times_delta:
+        field_perc = field_delta * scale
+        field_perc = round(field_perc, 1)
+        # make sure we don't return negative values or values over 100%
+        field_perc = min(max(0.0, field_perc), 100.0)
+        nums.append(field_perc)
+    return _ntp.scputimes(*nums)
+
+
+class _CpuSample:
+    """Opaque token returned by CpuSampler.sample().
+
+    It only stores a reference to the sampler which produced it plus the
+    sequence number of the frame, so that holding on to a token does not
+    prevent its frame from being evicted from the sampler's history.
+    """
+
+    __slots__ = ("_sampler", "_seq")
+
+    def __init__(self, sampler, seq):
+        self._sampler = sampler
+        self._seq = seq
+
+    def __repr__(self):
+        return f"<CpuSample seq={self._seq}>"
+
+
+_CpuFrameBase = collections.namedtuple(
+    "_CpuFrameBase", ["btime", "cpus"]
+)
+
+
+class _CpuFrame(_CpuFrameBase):
+    """An immutable, successfully read /proc/stat frame.
+
+    *btime* is the boot time as an int, *cpus* an immutable-by-convention
+    ``{cpu_number: scputimes}`` dict.
+    """
+
+    __slots__ = ()
+
+
+class CpuSampler:
+    """Read /proc/stat once per call and retain the last *history*
+    samples, keyed by logical CPU number.
+
+    Contrary to :func:`cpu_times` / :func:`cpu_percent`, samples are not
+    matched by their position inside the file. This makes it safe to
+    compare samples taken while a CPU was offlined and then onlined
+    again: times stay associated with the same CPU number.
+
+    *history* must be an int between 2 and 64 (booleans are rejected).
+    Only the most recent *history* successful samples are retained;
+    holding on to a sample token does not extend its retention.
+
+    ``sample()`` reads ``PROCFS_PATH`` as it was set when the sampler was
+    created (not the one in effect when ``sample()`` is called) and
+    returns an opaque token to be passed to
+    ``cpu_times(percpu=True, sample=token)``,
+    ``cpu_percent(percpu=True, window=(token1, token2))`` or
+    ``cpu_times_percent(percpu=True, window=(token1, token2))``.
+
+    Only available on Linux.
+    """
+
+    def __init__(self, history=8):
+        if not LINUX:
+            msg = "CpuSampler is only available on Linux"
+            raise NotImplementedError(msg)
+        if isinstance(history, bool) or not isinstance(history, int):
+            msg = f"history must be an int (got {history!r})"
+            raise ValueError(msg)
+        if not 2 <= history <= 64:
+            msg = f"history must be between 2 and 64 (got {history})"
+            raise ValueError(msg)
+        self._history = history
+        # PROCFS_PATH is captured once, here.
+        self._procfs_path = _psplatform.get_procfs_path()
+        self._frames = collections.OrderedDict()
+        self._next_seq = 0
+        # Protects _frames / _next_seq. Never held while reading /proc.
+        self._state_lock = threading.Lock()
+        # Serializes disk reads so that a later-started sample can never
+        # be observed before an earlier-started one.
+        self._sample_lock = threading.Lock()
+
+    def sample(self):
+        """Read /proc/stat once and return a sample token.
+
+        Raises ValueError if the file content is invalid. Any error
+        coming from reading the file is propagated as-is. On failure the
+        previously retained frames are left untouched.
+        """
+        with self._sample_lock:
+            btime, cpus = _psplatform.cpu_stat_snapshot(self._procfs_path)
+            frame = _CpuFrame(btime=btime, cpus=cpus)
+            with self._state_lock:
+                seq = self._next_seq
+                self._next_seq += 1
+                self._frames[seq] = frame
+                while len(self._frames) > self._history:
+                    self._frames.popitem(last=False)
+            return _CpuSample(self, seq)
+
+    def _frame_for(self, token):
+        """Return the frame referenced by *token* or raise ValueError."""
+        if not isinstance(token, _CpuSample):
+            msg = f"invalid sample token (got {token!r})"
+            raise ValueError(msg)
+        if token._sampler is not self:
+            msg = "sample token comes from a different sampler"
+            raise ValueError(msg)
+        with self._state_lock:
+            frame = self._frames.get(token._seq)
+        if frame is None:
+            msg = "sample token is expired"
+            raise ValueError(msg)
+        return frame
+
+    def _window_frames(self, a, b):
+        """Return the list of frames from *a* to *b*, inclusive."""
+        for token in (a, b):
+            if not isinstance(token, _CpuSample):
+                msg = f"invalid sample token (got {token!r})"
+                raise ValueError(msg)
+        if a._sampler is not self or b._sampler is not self:
+            msg = "sample tokens come from different samplers"
+            raise ValueError(msg)
+        with self._state_lock:
+            if a._seq not in self._frames or b._seq not in self._frames:
+                msg = "sample token is expired"
+                raise ValueError(msg)
+            if a._seq >= b._seq:
+                msg = "sample token 'a' must be earlier than 'b'"
+                raise ValueError(msg)
+            # Retention is contiguous, so every seq in between is there.
+            return [
+                self._frames[seq] for seq in range(a._seq, b._seq + 1)
+            ]
+
+
+def _resolve_window(window):
+    """Validate the *window* argument and return its list of frames."""
+    if not isinstance(window, (tuple, list)) or len(window) != 2:
+        msg = f"window must be a (a, b) pair (got {window!r})"
+        raise ValueError(msg)
+    a, b = window
+    for token in (a, b):
+        if not isinstance(token, _CpuSample):
+            msg = f"invalid sample token (got {token!r})"
+            raise ValueError(msg)
+    if a._sampler is not b._sampler:
+        msg = "sample tokens come from different samplers"
+        raise ValueError(msg)
+    return a._sampler._window_frames(a, b)
+
+
+def _window_percent(frames, per_field):
+    """Calculate percentages for each CPU present in the last frame.
+
+    *frames* is the ordered list of frames in a window. Keys of the
+    returned dict are integer CPU numbers taken from the last frame.
+    A value is None when the CPU was absent in any frame, when any of
+    its counters decreased between two consecutive frames, or when the
+    boot time differs across the window.
+    """
+    b_frame = frames[-1]
+    keys = sorted(b_frame.cpus)
+    if any(frame.btime != frames[0].btime for frame in frames):
+        return dict.fromkeys(keys)
+    ret = {}
+    calc = _cpu_times_percent_calc if per_field else _cpu_percent_calc
+    for cpu in keys:
+        prev = None
+        valid = True
+        for frame in frames:
+            times = frame.cpus.get(cpu)
+            if times is None:
+                valid = False
+                break
+            if prev is not None and any(
+                new < old for new, old in zip(times, prev)
+            ):
+                valid = False
+                break
+            prev = times
+        if valid:
+            ret[cpu] = calc(frames[0].cpus[cpu], b_frame.cpus[cpu])
+        else:
+            ret[cpu] = None
+    return ret
+
+
+def cpu_percent(interval=None, percpu=False, window=None):
     """Return a float representing the current system-wide CPU
     utilization as a percentage.
 
@@ -2156,6 +2386,16 @@ def cpu_percent(interval=None, percpu=False):
       2.9
       >>>
     """
+    if window is not None:
+        if not percpu:
+            msg = "window requires percpu=True"
+            raise ValueError(msg)
+        if interval is not None:
+            msg = "window and interval are mutually exclusive"
+            raise ValueError(msg)
+        frames = _resolve_window(window)
+        return _window_percent(frames, per_field=False)
+
     tid = threading.current_thread().ident
     blocking = interval is not None and interval > 0.0
     if interval is not None and interval < 0:
@@ -2163,16 +2403,7 @@ def cpu_percent(interval=None, percpu=False):
         raise ValueError(msg)
 
     def calculate(t1, t2):
-        times_delta = _cpu_times_deltas(t1, t2)
-        all_delta = _cpu_tot_time(times_delta)
-        busy_delta = _cpu_busy_time(times_delta)
-
-        try:
-            busy_perc = (busy_delta / all_delta) * 100
-        except ZeroDivisionError:
-            return 0.0
-        else:
-            return round(busy_perc, 1)
+        return _cpu_percent_calc(t1, t2)
 
     # system-wide usage
     if not percpu:
@@ -2203,7 +2434,7 @@ _last_cpu_times_2 = _last_cpu_times.copy()
 _last_per_cpu_times_2 = _last_per_cpu_times.copy()
 
 
-def cpu_times_percent(interval=None, percpu=False):
+def cpu_times_percent(interval=None, percpu=False, window=None):
     """Same as cpu_percent() but provides utilization percentages
     for each specific CPU time as is returned by cpu_times().
     For instance, on Linux we'll get:
@@ -2214,8 +2445,21 @@ def cpu_times_percent(interval=None, percpu=False):
       >>>
 
     *interval* and *percpu* arguments have the same meaning as in
-    cpu_percent().
+    cpu_percent(). With *window* (a ``(a, b)`` pair of tokens returned
+    by :meth:`CpuSampler.sample`) calculate the percentages across the
+    sampled window instead. *window* requires ``percpu=True`` and is
+    mutually exclusive with *interval*.
     """
+    if window is not None:
+        if not percpu:
+            msg = "window requires percpu=True"
+            raise ValueError(msg)
+        if interval is not None:
+            msg = "window and interval are mutually exclusive"
+            raise ValueError(msg)
+        frames = _resolve_window(window)
+        return _window_percent(frames, per_field=True)
+
     tid = threading.current_thread().ident
     blocking = interval is not None and interval > 0.0
     if interval is not None and interval < 0:
@@ -2223,21 +2467,7 @@ def cpu_times_percent(interval=None, percpu=False):
         raise ValueError(msg)
 
     def calculate(t1, t2):
-        nums = []
-        times_delta = _cpu_times_deltas(t1, t2)
-        all_delta = _cpu_tot_time(times_delta)
-        # "scale" is the value to multiply each delta with to get percentages.
-        # We use "max" to avoid division by zero (if all_delta is 0, then all
-        # fields are 0 so percentages will be 0 too. all_delta cannot be a
-        # fraction because cpu times are integers)
-        scale = 100.0 / max(1, all_delta)
-        for field_delta in times_delta:
-            field_perc = field_delta * scale
-            field_perc = round(field_perc, 1)
-            # make sure we don't return negative values or values over 100%
-            field_perc = min(max(0.0, field_perc), 100.0)
-            nums.append(field_perc)
-        return _ntp.scputimes(*nums)
+        return _cpu_times_percent_calc(t1, t2)
 
     # system-wide usage
     if not percpu:

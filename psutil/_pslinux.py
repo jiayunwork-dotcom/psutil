@@ -532,6 +532,88 @@ def per_cpu_times():
         return cpus
 
 
+_CPU_LABEL_RE = re.compile(rb'cpu(\d+)')
+
+
+def cpu_stat_snapshot(procfs_path=None):
+    """Read <procfs_path>/stat exactly once and return a
+    (btime, {cpu_number: scputimes}) tuple.
+
+    Unlike cpu_times() and per_cpu_times() this reads the whole file in
+    a single pass and keeps the CPU number each line refers to, so that
+    samples survive cores going offline / coming back online (the
+    position inside the file is not meaningful in that case).
+
+    Raise ValueError if "btime" is missing, duplicated or not a
+    non-negative integer, or if a per-CPU line has a duplicated CPU
+    number or missing / invalid counters. OSError (and any other error
+    coming from reading the file) is propagated as-is.
+    """
+    if procfs_path is None:
+        procfs_path = get_procfs_path()
+    path = f"{procfs_path}/stat"
+    num_fields = len(ntp.scputimes._fields)
+    btime = None
+    cpus = {}
+    with open_binary(path) as f:
+        for line in f:
+            fields = line.split()
+            if not fields:
+                continue
+            label = fields[0]
+            if label == b'btime':
+                if btime is not None:
+                    msg = f"duplicated 'btime' line in {path}"
+                    raise ValueError(msg)
+                if len(fields) < 2:
+                    msg = f"malformed 'btime' line in {path}"
+                    raise ValueError(msg)
+                try:
+                    value = int(fields[1])
+                except ValueError:
+                    msg = f"invalid 'btime' value {fields[1]!r} in {path}"
+                    raise ValueError(msg) from None
+                if value < 0:
+                    msg = f"negative 'btime' value {value} in {path}"
+                    raise ValueError(msg)
+                btime = value
+                continue
+            match = _CPU_LABEL_RE.fullmatch(label)
+            if match is None:
+                # "cpu" (system-wide) and non-CPU lines are ignored.
+                continue
+            cpu_num = int(match.group(1))
+            if cpu_num in cpus:
+                msg = f"duplicated CPU number {cpu_num} in {path}"
+                raise ValueError(msg)
+            values = fields[1:]
+            if len(values) < num_fields:
+                msg = f"missing CPU counters for cpu{cpu_num} in {path}"
+                raise ValueError(msg)
+            nums = []
+            for value in values[:num_fields]:
+                try:
+                    num = int(value)
+                except ValueError:
+                    msg = (
+                        f"invalid CPU counter {value!r} for "
+                        f"cpu{cpu_num} in {path}"
+                    )
+                    raise ValueError(msg) from None
+                if num < 0:
+                    msg = (
+                        f"negative CPU counter {num} for "
+                        f"cpu{cpu_num} in {path}"
+                    )
+                    raise ValueError(msg)
+                nums.append(num / CLOCK_TICKS)
+            cpus[cpu_num] = ntp.scputimes(*nums)
+    if btime is None:
+        msg = f"line 'btime' not found in {path}"
+        raise ValueError(msg)
+    return btime, cpus
+
+
 def cpu_count_logical():
     """Return the number of logical CPUs in the system."""
     try:

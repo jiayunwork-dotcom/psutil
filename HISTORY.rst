@@ -18,6 +18,13 @@
   ``as_dict`` / ``process_iter`` accept a non-empty list or tuple of
   the four supported field names only; ``audit`` must be a boolean.
 
+- [Linux]: new :class:`CpuSampler` class to sample ``/proc/stat`` and
+  compare per-CPU times by logical CPU number instead of by line position,
+  which stays correct when a CPU goes offline and the lines shift.
+  :func:`cpu_times` gained the ``sample`` argument and
+  :func:`cpu_percent` / :func:`cpu_times_percent` gained the ``window``
+  argument, both taking tokens returned by ``CpuSampler.sample()``.
+
 7.2.1
 =====
 

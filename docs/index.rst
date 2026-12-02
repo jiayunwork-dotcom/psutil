@@ -114,7 +114,7 @@ System related functions
 CPU
 ---
 
-.. function:: cpu_times(percpu=False)
+.. function:: cpu_times(percpu=False, sample=None)
 
   Return system CPU times as a named tuple.
   Every attribute represents the seconds the CPU has spent in the given mode.
@@ -164,7 +164,11 @@ CPU
       Surprisingly sometimes this might not be the case (at least on Windows
       and Linux), see `#1210 <https://github.com/giampaolo/psutil/issues/1210#issuecomment-363046156>`__.
 
-.. function:: cpu_percent(interval=None, percpu=False)
+  On Linux, *sample* may be a token returned by :meth:`CpuSampler.sample`;
+  in that case a ``{cpu_number: times}`` dict for the sampled frame is
+  returned instead. *sample* requires ``percpu=True``.
+
+.. function:: cpu_percent(interval=None, percpu=False, window=None)
 
   Return a float representing the current system-wide CPU utilization as a
   percentage. When *interval* is > ``0.0`` compares system CPU times elapsed
@@ -203,7 +207,7 @@ CPU
 
   .. versionchanged:: 5.9.6 function is now thread safe.
 
-.. function:: cpu_times_percent(interval=None, percpu=False)
+.. function:: cpu_times_percent(interval=None, percpu=False, window=None)
 
   Same as :func:`cpu_percent()` but provides utilization percentages for each
   specific CPU time as is returned by
@@ -222,6 +226,68 @@ CPU
     4.1.0 two new *interrupt* and *dpc* fields are returned on Windows.
 
   .. versionchanged:: 5.9.6 function is now thread safe.
+
+.. class:: CpuSampler(history=8)
+
+  *Linux only.* Return a ``NotImplementedError`` on other platforms.
+
+  A sampler which reads ``/proc/stat`` once per :meth:`sample` call and
+  keeps the last *history* successful samples. *history* must be an integer
+  between ``2`` and ``64``; booleans and other types raise ``ValueError``.
+  Only the most recent *history* successful samples are retained: holding
+  on to a returned sample token does not extend its retention.
+
+  Unlike :func:`cpu_times` and :func:`cpu_percent`, samples are keyed by the
+  logical CPU number read from the file instead of by the position of the
+  line inside it. This means that, when a CPU is offlined and later onlined
+  again (so that the lines shift position), times stay associated with the
+  correct CPU.
+
+  The ``PROCFS_PATH`` used is the one in effect when the sampler is
+  created, not the one in effect when :meth:`sample` is called.
+
+  .. method:: sample()
+
+    Read ``/proc/stat`` once and return an opaque sample token.
+    Any error raised while reading the file is propagated unchanged.
+    If the content is invalid (missing, duplicated or negative ``btime``;
+    duplicated CPU numbers; missing or invalid per-CPU counters) a
+    ``ValueError`` is raised and the previously retained samples are left
+    untouched.
+
+  Sample tokens can be used with :func:`cpu_times` via the *sample*
+  argument and with :func:`cpu_percent` / :func:`cpu_times_percent` via the
+  *window* argument::
+
+    >>> import psutil
+    >>> s = psutil.CpuSampler(history=8)
+    >>> a = s.sample()
+    >>> # ... some time later ...
+    >>> b = s.sample()
+    >>> psutil.cpu_times(percpu=True, sample=b)
+    {0: scputimes(user=1.0, ...), 1: scputimes(user=2.0, ...)}
+    >>> psutil.cpu_percent(percpu=True, window=(a, b))
+    {0: 12.5, 1: None}
+    >>> psutil.cpu_times_percent(percpu=True, window=(a, b))
+    {0: scputimes(user=10.0, ...), 1: None}
+
+  A ``window=(a, b)`` pair computes percentages between two sampled
+  frames, reusing the same percentage semantics as :func:`cpu_percent` and
+  :func:`cpu_times_percent`. The keys are the integer CPU numbers of the
+  last frame. A per-CPU value is ``None`` when the boot time changed
+  anywhere in the window, when that CPU was missing from any frame
+  (including the first one), or when any of its counters decreased between
+  two consecutive frames. Invalid, expired or cross-sampler tokens, or a
+  window whose *a* is not earlier than *b*, raise ``ValueError``; so do
+  passing *sample* or *window* without ``percpu=True`` and passing
+  *window* together with a non-``None`` *interval*.
+
+  Concurrent sampling and querying are linearizable: results can always be
+  explained by a serial ordering in which calls that finished before
+  another call started are ordered first. Queries over already retained
+  frames complete even while another sample is reading the file, and never
+  observe a partially read frame. A window can be queried repeatedly and
+  its result does not change when a new sample is taken.
 
 .. function:: cpu_count(logical=True)
 

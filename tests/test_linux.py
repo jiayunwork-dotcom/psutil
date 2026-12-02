@@ -17,6 +17,7 @@ import shutil
 import socket
 import struct
 import textwrap
+import threading
 import time
 import warnings
 from unittest import mock
@@ -916,6 +917,418 @@ class TestSystemCPUStats(PsutilTestCase):
         vmstat_value = vmstat("interrupts")
         psutil_value = psutil.cpu_stats().interrupts
         assert abs(vmstat_value - psutil_value) < 500
+
+
+STAT_HEADER = "cpu  0 0 0 0 0 0 0 0 0 0\n"
+
+
+def stat_content(cpus, btime=1000, header=STAT_HEADER):
+    """Build /proc/stat content from a {cpu_num: {field: value}} dict.
+
+    Missing fields default to 0. The lines are emitted in the given dict
+    order so that tests can verify that row order does not matter.
+    """
+    fields = psutil.cpu_times()._fields
+    lines = [header]
+    for cpu_num, values in cpus.items():
+        counters = [values.get(field, 0) for field in fields]
+        lines.append(f"cpu{cpu_num} " + " ".join(map(str, counters)) + "\n")
+    if btime is not None:
+        lines.append(f"btime {btime}\n")
+    return "".join(lines).encode()
+
+
+@contextlib.contextmanager
+def mock_stat_frames(frames):
+    """Like mock_open_content() but serves one /proc/stat content per
+    open() call, in order. The last content is reused for extra calls.
+    """
+    frames = list(frames)
+    calls = {"n": 0}
+
+    def open_mock(name, *args, **kwargs):
+        if name == "/proc/stat":
+            idx = min(calls["n"], len(frames) - 1)
+            calls["n"] += 1
+            return io.BytesIO(frames[idx])
+        return orig_open(name, *args, **kwargs)
+
+    orig_open = open
+    with mock.patch("builtins.open", create=True, side_effect=open_mock):
+        yield calls
+
+
+@pytest.mark.skipif(not LINUX, reason="LINUX only")
+class TestCpuSampler(PsutilTestCase):
+    """Usage:
+
+    >>> s = psutil.CpuSampler(history=8)
+    >>> a = s.sample()
+    >>> ...
+    >>> b = s.sample()
+    >>> psutil.cpu_times(percpu=True, sample=b)
+    {0: scputimes(...), 1: scputimes(...)}
+    >>> psutil.cpu_percent(percpu=True, window=(a, b))
+    {0: 12.5, 1: None}
+    >>> psutil.cpu_times_percent(percpu=True, window=(a, b))
+    {0: scputimes(user=..., ...), 1: None}
+    """
+
+    def test_history_validation(self):
+        for bad in (True, False, 0, 1, 65, 2.0, "8", None):
+            with pytest.raises(ValueError):
+                psutil.CpuSampler(history=bad)
+        for good in (2, 8, 64):
+            psutil.CpuSampler(history=good)
+
+    def test_not_implemented_on_non_linux(self):
+        with mock.patch("psutil.LINUX", False):
+            with pytest.raises(NotImplementedError):
+                psutil.CpuSampler()
+
+    def test_sample_and_query(self):
+        frames = [
+            stat_content({
+                0: {"user": 10, "idle": 90},
+                1: {"user": 20, "idle": 80},
+            }),
+            stat_content({
+                0: {"user": 30, "idle": 170},
+                1: {"user": 20, "idle": 180},
+            }),
+        ]
+        with mock_stat_frames(frames) as calls:
+            s = psutil.CpuSampler()
+            a = s.sample()
+            b = s.sample()
+            assert calls["n"] == 2
+            times = psutil.cpu_times(percpu=True, sample=b)
+            assert set(times) == {0, 1}
+            assert calls["n"] == 2  # served from cache, no new read
+        assert times == psutil.cpu_times(percpu=True, sample=b)
+        perc = psutil.cpu_percent(percpu=True, window=(a, b))
+        assert set(perc) == {0, 1}
+        # CPU 0: +20 user, +80 idle -> 20%.
+        assert perc[0] == 20.0
+        # CPU 1: no change -> 0.0.
+        assert perc[1] == 0.0
+        tp = psutil.cpu_times_percent(percpu=True, window=(a, b))
+        assert tp[0].user == 20.0
+        assert tp[0].idle == 80.0
+        assert tp[1].user == 0.0
+        # Repeated queries don't change with the next frame.
+        with mock_stat_frames([
+            stat_content({
+                0: {"user": 999, "idle": 999},
+                1: {"user": 999, "idle": 999},
+            })
+        ]):
+            s.sample()
+            assert psutil.cpu_percent(percpu=True, window=(a, b)) == perc
+
+    def test_row_order_does_not_matter(self):
+        frames = [
+            stat_content({
+                0: {"user": 10, "idle": 90},
+                1: {"user": 20, "idle": 80},
+            }),
+            stat_content({
+                1: {"user": 20, "idle": 180},
+                0: {"user": 30, "idle": 170},
+            }),
+        ]
+        with mock_stat_frames(frames):
+            s = psutil.CpuSampler()
+            a = s.sample()
+            b = s.sample()
+        perc = psutil.cpu_percent(percpu=True, window=(a, b))
+        assert perc == {0: 20.0, 1: 0.0}
+
+    def test_history_retention(self):
+        frames = [
+            stat_content({0: {"user": i * 10, "idle": 100 + i * 10}})
+            for i in range(10)
+        ]
+        with mock_stat_frames(frames):
+            s = psutil.CpuSampler(history=2)
+            tokens = [s.sample() for _ in range(3)]
+            # Oldest frame is still kept for the first two samples.
+            assert psutil.cpu_times(percpu=True, sample=tokens[1])
+            # Holding on to a token does not extend retention.
+            psutil.cpu_times(percpu=True, sample=tokens[2])
+            with pytest.raises(ValueError):
+                psutil.cpu_times(percpu=True, sample=tokens[0])
+            with pytest.raises(ValueError):
+                psutil.cpu_percent(percpu=True, window=(tokens[0], tokens[2]))
+            # tokens[1] -> tokens[2]: +10 user, +10 idle -> 50%.
+            assert psutil.cpu_percent(
+                percpu=True, window=(tokens[1], tokens[2])
+            ) == {0: 50.0}
+
+    def test_failure_does_not_evict(self):
+        good = stat_content({0: {"user": 10, "idle": 90}})
+        frames = [
+            good,
+            b"cpu0 1 2 3\n",
+            stat_content({0: {"user": 30, "idle": 170}}),
+        ]
+        with mock_stat_frames(frames):
+            s = psutil.CpuSampler(history=2)
+            a = s.sample()
+            with pytest.raises(ValueError):
+                s.sample()
+            b = s.sample()
+        assert psutil.cpu_times(percpu=True, sample=a)
+        # +20 user, +80 idle -> 20%.
+        assert psutil.cpu_percent(percpu=True, window=(a, b)) == {0: 20.0}
+
+    def test_read_error_propagates(self):
+        with mock_open_exception("/proc/stat", PermissionError(13, "denied")):
+            s = psutil.CpuSampler()
+            with pytest.raises(PermissionError):
+                s.sample()
+
+    def test_invalid_stat_content(self):
+        header = b"cpu 0 0 0 0 0 0 0 0 0 0\n"
+        cases = [
+            # btime missing
+            STAT_HEADER.encode(),
+            # btime duplicated
+            stat_content({0: {"user": 1, "idle": 1}}) + b"btime 1000\n",
+            # btime not an int
+            stat_content({0: {"user": 1, "idle": 1}}, btime="x"),
+            # btime negative
+            stat_content({0: {"user": 1, "idle": 1}}, btime=-1),
+            # duplicated cpu number
+            stat_content({0: {"user": 1, "idle": 1}})
+            + b"cpu0 1 0 0 1 0 0 0 0 0 0\n",
+            # missing counters
+            header + b"btime 1\ncpu0 1 0\n",
+            # negative counter
+            header + b"btime 1\ncpu0 1 0 0 -1 0 0 0 0 0 0\n",
+            # non-integer counter
+            header + b"btime 1\ncpu0 1 0 0 x 0 0 0 0 0 0\n",
+        ]
+        for content in cases:
+            with mock_stat_frames([content]):
+                s = psutil.CpuSampler()
+                with pytest.raises(ValueError):
+                    s.sample()
+
+    def test_percpu_missing_midway(self):
+        frames = [
+            stat_content({
+                0: {"user": 10, "idle": 90},
+                1: {"user": 10, "idle": 90},
+            }),
+            stat_content({0: {"user": 20, "idle": 180}}),
+            stat_content({
+                0: {"user": 30, "idle": 270},
+                1: {"user": 30, "idle": 270},
+            }),
+        ]
+        with mock_stat_frames(frames):
+            s = psutil.CpuSampler()
+            a = s.sample()
+            m = s.sample()
+            b = s.sample()
+        # CPU 0: +20 user, +180 idle -> 10%.
+        perc = psutil.cpu_percent(percpu=True, window=(a, b))
+        assert perc[0] == 10.0
+        assert perc[1] is None
+        # CPU 1 absent in the "m" frame too.
+        perc = psutil.cpu_percent(percpu=True, window=(m, b))
+        assert perc[0] == 10.0
+        assert perc[1] is None
+
+    def test_counter_decrease(self):
+        frames = [
+            stat_content({
+                0: {"user": 10, "idle": 90},
+                1: {"user": 10, "idle": 90},
+            }),
+            stat_content({
+                0: {"user": 5, "idle": 190},
+                1: {"user": 20, "idle": 190},
+            }),
+        ]
+        with mock_stat_frames(frames):
+            s = psutil.CpuSampler()
+            a = s.sample()
+            b = s.sample()
+        perc = psutil.cpu_percent(percpu=True, window=(a, b))
+        # CPU 0 "user" went backwards -> None; CPU 1: +10 user, +100
+        # idle -> ~9.1%.
+        assert perc[0] is None
+        assert perc[1] == 9.1
+
+    def test_btime_change_invalidates_window(self):
+        frames = [
+            stat_content({0: {"user": 10, "idle": 90}}, btime=1000),
+            stat_content({0: {"user": 20, "idle": 180}}, btime=1000),
+            stat_content({0: {"user": 30, "idle": 270}}, btime=2000),
+        ]
+        with mock_stat_frames(frames):
+            s = psutil.CpuSampler()
+            a = s.sample()
+            m = s.sample()
+            b = s.sample()
+        # +10 user, +90 idle -> 10%.
+        assert psutil.cpu_percent(percpu=True, window=(a, m)) == {0: 10.0}
+        assert psutil.cpu_percent(percpu=True, window=(a, b)) == {0: None}
+        assert psutil.cpu_times_percent(
+            percpu=True, window=(m, b)
+        ) == {0: None}
+
+    def test_invalid_tokens(self):
+        with mock_stat_frames([stat_content({0: {"user": 1, "idle": 1}})]):
+            s1 = psutil.CpuSampler()
+            a = s1.sample()
+            b = s1.sample()
+            s2 = psutil.CpuSampler()
+            other = s2.sample()
+        for token in (object(), "token", 1):
+            with pytest.raises(ValueError):
+                psutil.cpu_times(percpu=True, sample=token)
+            with pytest.raises(ValueError):
+                psutil.cpu_percent(percpu=True, window=(a, token))
+            with pytest.raises(ValueError):
+                psutil.cpu_times_percent(percpu=True, window=(a, token))
+        with pytest.raises(ValueError):
+            psutil.cpu_percent(percpu=True, window=(a, other))
+        with pytest.raises(ValueError):
+            psutil.cpu_percent(percpu=True, window=(b, a))
+        with pytest.raises(ValueError):
+            psutil.cpu_percent(percpu=True, window=(a, a))
+        with pytest.raises(ValueError):
+            psutil.cpu_times_percent(percpu=True, window=(a, a))
+
+    def test_argument_validation(self):
+        with mock_stat_frames([stat_content({0: {"user": 1, "idle": 1}})]):
+            s = psutil.CpuSampler()
+            a = s.sample()
+            b = s.sample()
+        with pytest.raises(ValueError):
+            psutil.cpu_times(sample=a)
+        with pytest.raises(ValueError):
+            psutil.cpu_percent(window=(a, b))
+        with pytest.raises(ValueError):
+            psutil.cpu_times_percent(window=(a, b))
+        with pytest.raises(ValueError):
+            psutil.cpu_percent(percpu=True, window=(a, b), interval=0.1)
+        with pytest.raises(ValueError):
+            psutil.cpu_times_percent(percpu=True, window=(a, b), interval=0.1)
+
+    def test_procfs_path_captured_at_creation(self):
+        my_procfs = self.get_testfn()
+        os.mkdir(my_procfs)
+        try:
+            with open(os.path.join(my_procfs, "stat"), "wb") as f:
+                f.write(stat_content({0: {"user": 10, "idle": 90}}))
+            psutil.PROCFS_PATH = my_procfs
+            s = psutil.CpuSampler()
+            psutil.PROCFS_PATH = "/proc"
+            with mock_stat_frames([
+                stat_content({
+                    0: {"user": 20, "idle": 180},
+                    1: {"user": 1, "idle": 1},
+                })
+            ]):
+                token = s.sample()
+            assert set(psutil.cpu_times(percpu=True, sample=token)) == {0}
+        finally:
+            psutil.PROCFS_PATH = "/proc"
+            shutil.rmtree(my_procfs)
+
+    def test_concurrent_sampling_and_query(self):
+        # Results must be explainable by some serial order in which calls
+        # that finished earlier are ordered before calls that started
+        # later, and queries must never observe a half-written frame.
+        frames = [
+            stat_content({0: {"user": i * 10, "idle": 1000}})
+            for i in range(60)
+        ]
+        with mock_stat_frames(frames):
+            s = psutil.CpuSampler(history=64)
+            tokens = []
+            errors = []
+            lock = threading.Lock()
+
+            def worker(n):
+                try:
+                    for _ in range(n):
+                        tok = s.sample()
+                        times = psutil.cpu_times(percpu=True, sample=tok)
+                        # A query on the just-returned token must see a
+                        # complete frame, never a partially written one.
+                        assert set(times) == {0}
+                        with lock:
+                            tokens.append(tok)
+                except Exception as err:  # noqa: BLE001
+                    errors.append(err)
+
+            threads = [
+                threading.Thread(target=worker, args=(10,)) for _ in range(4)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            assert not errors
+            assert len(tokens) == 40
+            # The internal (serial) sequence numbers must be unique and
+            # ordering by them must yield monotonically non-decreasing
+            # counters, proving samples were applied in a serial order.
+            seqs = [tok._seq for tok in tokens]
+            assert len(set(seqs)) == 40
+            by_seq = sorted(tokens, key=lambda tok: tok._seq)
+            values = [
+                psutil.cpu_times(percpu=True, sample=tok)[0].user
+                for tok in by_seq
+            ]
+            assert values == sorted(values)
+
+    def test_query_does_not_wait_for_inflight_sample(self):
+        # A query on already-retained frames must complete even while
+        # another thread is still reading /proc/stat.
+        real_snapshot = psutil._psplatform.cpu_stat_snapshot
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_snapshot(procfs_path=None):
+            entered.set()
+            release.wait(timeout=10)
+            return real_snapshot(procfs_path)
+
+        with mock_stat_frames([
+            stat_content({0: {"user": 10, "idle": 90}}),
+        ]):
+            s = psutil.CpuSampler()
+            a = s.sample()
+        with mock.patch(
+            "psutil._psplatform.cpu_stat_snapshot", side_effect=slow_snapshot
+        ):
+            t = threading.Thread(target=s.sample)
+            t.start()
+            try:
+                assert entered.wait(timeout=10)
+                # While the sample is blocked the query must still work.
+                assert psutil.cpu_times(percpu=True, sample=a)
+                done = threading.Event()
+
+                def query():
+                    try:
+                        psutil.cpu_times(percpu=True, sample=a)
+                    finally:
+                        done.set()
+
+                qt = threading.Thread(target=query)
+                qt.start()
+                assert done.wait(timeout=5), "query blocked on sample"
+                qt.join()
+            finally:
+                release.set()
+                t.join(timeout=10)
 
 
 @pytest.mark.skipif(not LINUX, reason="LINUX only")
